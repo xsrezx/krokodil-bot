@@ -108,12 +108,26 @@ def esc(name) -> str:
     return html.escape(str(name or "Игрок"))
 
 
+def make_hint(word: str) -> str:
+    """Подсказка для всех: сколько букв и на какую начинается."""
+    w = word.strip()
+    letters = len(w.replace(" ", "").replace("-", ""))
+    first = w[0].upper() if w else "?"
+    return f"💡 <b>Подсказка:</b> слово из {letters} букв, начинается на «{first}»"
+
+
 def round_kb() -> InlineKeyboardMarkup:
-    """Кнопки раунда: слово видит только водящий, он же может сменить слово."""
-    return InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(text="🔒 Показать слово", callback_data="word"),
-        InlineKeyboardButton(text="⏭ Другое слово", callback_data="skip"),
-    ]])
+    """Кнопки раунда: слово и смена — только водящему, плюс подсказка всем."""
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="🔒 Показать слово", callback_data="word"),
+            InlineKeyboardButton(text="⏭ Другое слово", callback_data="skip"),
+        ],
+        [
+            InlineKeyboardButton(text="💡 Подсказка всем", callback_data="hint"),
+            InlineKeyboardButton(text="🏳️ Сдаюсь", callback_data="surrender"),
+        ],
+    ])
 
 
 def lead_kb() -> InlineKeyboardMarkup:
@@ -134,7 +148,8 @@ def theme_kb() -> InlineKeyboardMarkup:
 def ensure_game(chat_id: int) -> dict:
     return games.setdefault(
         chat_id,
-        {"leader": None, "word": None, "scores": {}, "names": {}, "last": None, "theme": "simple"},
+        {"leader": None, "word": None, "scores": {}, "names": {}, "last": None,
+         "theme": "simple", "surrendered": set(), "surr_word": None},
     )
 
 
@@ -236,6 +251,66 @@ async def cb_skip(cb: CallbackQuery):
     g["word"] = word
     g["last"] = word
     await cb.answer(f"Новое слово: {word}", show_alert=True)
+
+
+@dp.callback_query(F.data == "hint")
+async def cb_hint(cb: CallbackQuery):
+    g = games.get(cb.message.chat.id)
+    if not g or not g.get("word"):
+        await cb.answer("Игра не идёт. Напиши /igra 🙂", show_alert=True)
+        return
+    if cb.from_user.id != g["leader"]:
+        await cb.answer("Подсказку даёт только водящий 🙈", show_alert=True)
+        return
+    await cb.answer()
+    await cb.message.answer(make_hint(g["word"]))
+
+
+@dp.callback_query(F.data == "surrender")
+async def cb_surrender(cb: CallbackQuery):
+    g = games.get(cb.message.chat.id)
+    if not g or not g.get("word"):
+        await cb.answer("Игра не идёт. Напиши /igra 🙂", show_alert=True)
+        return
+    uid = cb.from_user.id
+    if uid == g["leader"]:
+        await cb.answer("Ты водящий — ты и так знаешь слово 😄", show_alert=True)
+        return
+    # голоса «сдаюсь» привязаны к текущему слову: сменилось слово — считаем заново
+    g.setdefault("surrendered", set())
+    if g.get("surr_word") != g["word"]:
+        g["surrendered"] = set()
+        g["surr_word"] = g["word"]
+    if uid in g["surrendered"]:
+        await cb.answer("Ты уже сдался 🏳️", show_alert=True)
+        return
+    g["surrendered"].add(uid)
+    g["names"][uid] = cb.from_user.first_name or "Игрок"
+    # сколько всего угадывающих: все в чате минус наш бот и минус водящий
+    try:
+        total = await cb.bot.get_chat_member_count(cb.message.chat.id)
+        need = max(1, total - 2)
+    except Exception:
+        need = max(1, len(g["names"]) - 1)
+    surr = len(g["surrendered"])
+    await cb.answer("Ты сдался 🏳️")
+    if surr >= need:
+        word = g["word"]
+        await cb.message.answer(f"🏳️ Все сдались! Слово было: <b>{esc(word)}</b>")
+        nword = new_word(cb.message.chat.id)
+        g["word"] = nword
+        g["last"] = nword
+        g["surrendered"] = set()
+        g["surr_word"] = nword
+        await cb.message.answer(
+            f"🎬 Водит по-прежнему <b>{esc(g['names'].get(g['leader'], 'Игрок'))}</b>!\n"
+            "Жми «🔒 Показать слово» и объясняй новое 👇",
+            reply_markup=round_kb(),
+        )
+    else:
+        await cb.message.answer(
+            f"🏳️ <b>{esc(g['names'][uid])}</b> сдался ({surr} из {need})"
+        )
 
 
 @dp.message(Command("schet", "score"))
